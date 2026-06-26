@@ -123,6 +123,11 @@ missing = [m for m in METRICS if m.key not in cities.columns]
 st.sidebar.header("Filters")
 all_states = sorted(cities["state"].unique())
 pick_states = st.sidebar.multiselect("States", all_states, default=all_states)
+pop_lo, pop_hi = int(cities["population"].min()), int(cities["population"].max())
+pop_range = st.sidebar.slider(
+    "Population", pop_lo, pop_hi, (pop_lo, pop_hi), step=1000, format="%d",
+    help="Filter cities by population (scope floor is 20,000).")
+st.sidebar.caption(f"{pop_range[0]:,} – {pop_range[1]:,} residents")
 show_heat = st.sidebar.toggle("Heatmap overlay", value=False,
                               help="Geographic intensity of opportunity (weighted by score)")
 top_n = st.sidebar.slider("Show top N cities", 10, len(cities), min(50, len(cities)), 5)
@@ -146,6 +151,7 @@ for m in present:
 
 # ---- Equal-weight fit score, then filter on actual metric values ----
 df = cities[cities["state"].isin(pick_states)].copy() if pick_states else cities.copy()
+df = df[df["population"].between(*pop_range)]
 scored = scoring.normalize(df)
 scored["score"] = scoring.composite(scored, {m.key: 1.0 for m in present})
 

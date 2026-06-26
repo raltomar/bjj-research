@@ -17,6 +17,7 @@ Run standalone:  python3 -m src.sources.police
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -27,20 +28,9 @@ import pandas as pd
 from src.config import RAW_DIR, STATES, get_fbi_key
 
 CDE_BASE = "https://api.usa.gov/crime/fbi/cde"
-PE_FROM, PE_TO = 2018, 2023  # ask for a range; we keep the latest non-null year
+PE_FROM, PE_TO = 2018, 2024  # required year-range query params; keep latest year
 CACHE = RAW_DIR / "police.parquet"
 
-# A police-employment record can spell the sworn-officer count a few ways across
-# CDE revisions; try direct count fields first, then male+female components.
-_OFFICER_KEYS = (
-    "officer_count", "pe_officer_ct", "total_officers", "sworn_officers",
-    "officers", "officer", "total_pe_officer",
-)
-_MF_OFFICER = (
-    ("male_officer", "female_officer"),
-    ("male_officers", "female_officers"),
-    ("male_officer_ct", "female_officer_ct"),
-)
 # Suffixes stripped so "Los Angeles Police Department" -> "los angeles".
 _AGENCY_SUFFIXES = (
     " police department", " police dept", " department of public safety",
@@ -49,16 +39,25 @@ _AGENCY_SUFFIXES = (
 )
 
 
-def _get(url: str, tries: int = 4, timeout: int = 30) -> object:
-    """GET + JSON with retry/backoff; raises the last error if all tries fail."""
+def _get(url: str, tries: int = 6, timeout: int = 40) -> object:
+    """GET + JSON with retry/backoff; raises the last error if all tries fail.
+
+    The CDE police-employment endpoint returns intermittent 503s, so retry
+    generously. A 404 means a wrong path (permanent) — fail fast, don't hammer.
+    """
     last: Exception | None = None
     for i in range(tries):
         try:
             with urllib.request.urlopen(url, timeout=timeout) as r:
                 return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise
+            last = e
+            time.sleep(min(2 * (i + 1), 12))
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             last = e
-            time.sleep(2 * (i + 1))
+            time.sleep(min(2 * (i + 1), 12))
     assert last is not None
     raise last
 
@@ -93,40 +92,52 @@ def _norm(name: str | None) -> str:
     return s.strip()
 
 
-def _officer_count(rec: dict) -> int | None:
-    for k in _OFFICER_KEYS:
-        v = rec.get(k)
-        if isinstance(v, (int, float)) and v >= 0:
-            return int(v)
-    for mk, fk in _MF_OFFICER:
-        if rec.get(mk) is not None and rec.get(fk) is not None:
+def _aliases(name: str) -> set[str]:
+    """Normalized name plus any parenthetical alias, so an 'Official (Common)'
+    city name like 'San Buenaventura (Ventura)' also matches a 'Ventura Police
+    Department' agency. Returns {'san buenaventura', 'ventura'}."""
+    out = {_norm(re.sub(r"\(.*?\)", "", name))}
+    m = re.search(r"\((.*?)\)", name)
+    if m:
+        out.add(_norm(m.group(1)))
+    out.discard("")
+    return out
+
+
+def _officers_by_year(actuals: dict) -> dict[int, int]:
+    """Total sworn officers per year from the PE 'actuals' block.
+
+    Shape is {"actuals": {<series>: {<year>: value}}} with gender-split series
+    ("Male Officers", "Female Officers", "Male Civilians", ...). Prefer an
+    explicit officer total if one exists, else sum the male/female officer
+    series; civilian series are excluded.
+    """
+    if not isinstance(actuals, dict):
+        return {}
+    officer = {k: v for k, v in actuals.items()
+               if "officer" in k.lower() and "civilian" not in k.lower()
+               and isinstance(v, dict)}
+    use = {k: v for k, v in officer.items() if "total" in k.lower()} or officer
+    out: dict[int, int] = {}
+    for series in use.values():
+        for yr, val in series.items():
             try:
-                return int(rec[mk]) + int(rec[fk])
+                y, n = int(yr), int(val)
             except (TypeError, ValueError):
-                pass
-    return None
+                continue
+            out[y] = out.get(y, 0) + n
+    return out
 
 
 def _latest_officers(ori: str, key: str) -> int | None:
-    """Latest non-null sworn-officer count for an agency over the year range."""
-    url = (f"{CDE_BASE}/pe/agency/{ori}/byYearRange"
+    """Latest year's total sworn-officer count for an agency (None if absent)."""
+    url = (f"{CDE_BASE}/pe/agency/{ori}"
            f"?from={PE_FROM}&to={PE_TO}&API_KEY={urllib.parse.quote(key)}")
     data = _get(url)
-    recs = data.get("data", data) if isinstance(data, dict) else data
-    if not isinstance(recs, list):
+    if not isinstance(data, dict):
         return None
-    best_year, best = -1, None
-    for rec in recs:
-        if not isinstance(rec, dict):
-            continue
-        try:
-            yr = int(rec.get("data_year") or rec.get("year") or 0)
-        except (TypeError, ValueError):
-            yr = 0
-        cnt = _officer_count(rec)
-        if cnt is not None and yr >= best_year:
-            best_year, best = yr, cnt
-    return best
+    by_year = {y: n for y, n in _officers_by_year(data.get("actuals", {})).items() if n > 0}
+    return by_year[max(by_year)] if by_year else None
 
 
 def _empty() -> pd.DataFrame:
@@ -143,10 +154,12 @@ def fetch(places: pd.DataFrame, refresh: bool = False) -> pd.DataFrame:
     if CACHE.exists() and not refresh:
         return pd.read_parquet(CACHE)
 
-    # Map (state, normalized city name) -> city_id so we only query matched agencies.
-    targets: dict[tuple[str, str], str] = {
-        (r.state, _norm(r.name)): r.city_id for r in places.itertuples()
-    }
+    # Map (state, normalized-name-or-alias) -> city_id so we query only matched
+    # agencies. Aliases also catch "Official (Common)" city names.
+    targets: dict[tuple[str, str], str] = {}
+    for r in places.itertuples():
+        for alias in _aliases(r.name):
+            targets[(r.state, alias)] = r.city_id
     counts: dict[str, int] = {}
     for usps in STATES:
         try:

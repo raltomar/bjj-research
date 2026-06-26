@@ -23,8 +23,19 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def composite(df: pd.DataFrame, weights: dict[str, float]) -> pd.Series:
-    """Weighted average of normalized metrics. `weights` maps metric key -> 0..1."""
+    """Weighted average of normalized metrics, computed per city over its
+    *available* metrics only.
+
+    A missing value (e.g. no municipal police count for a sheriff-policed city)
+    neither breaks nor penalizes the score — it simply doesn't contribute, and
+    the remaining metrics are re-weighted to fill the gap. `weights` maps metric
+    key -> 0..1.
+    """
     active = [m for m in METRICS if f"{m.key}__norm" in df.columns]
-    total = sum(weights.get(m.key, 0.0) for m in active) or 1.0
-    score = sum(df[f"{m.key}__norm"] * weights.get(m.key, 0.0) for m in active)
-    return score / total
+    if not active:
+        return pd.Series(0.0, index=df.index)
+    norm = pd.DataFrame({m.key: df[f"{m.key}__norm"] for m in active}, index=df.index)
+    w = pd.Series({m.key: weights.get(m.key, 0.0) for m in active})
+    score = (norm.fillna(0.0) * w).sum(axis=1)
+    denom = (norm.notna() * w).sum(axis=1).replace(0.0, 1.0)
+    return score / denom
